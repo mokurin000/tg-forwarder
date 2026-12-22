@@ -1,4 +1,3 @@
-
 /**
  * Stateless Telegram two-way relay bot (Cloudflare Workers).
  *
@@ -21,6 +20,7 @@ const TELEGRAM_API = "https://api.telegram.org";
 const MAX_TEXT_LENGTH = 4096; // sendMessage text limit (UTF-16 code units)
 const MAX_CAPTION_LENGTH = 1024; // Media caption limit (UTF-16 code units)
 const ROUTE_PATTERN = /^(-?\d+)-(\d+)$/;
+const SPAM_KEYWORDS_KEY = "spam_keywords";
 
 const MESSAGE_TYPES = [
   "photo",
@@ -86,7 +86,6 @@ async function handleUpdate(update, env) {
   }
 
   // Handle private messages from the owner.
-  // Only replies to forwarded notifications are processed.
   if (String(message.chat.id) === ownerId) {
     await handleOwnerMessage(message, env);
     return;
@@ -104,7 +103,66 @@ async function handleUpdate(update, env) {
     return;
   }
 
+  // Check spam keywords in text / caption.
+  const spamHit = await checkSpamKeywords(env, message);
+  if (spamHit) {
+    await env.BOT_KV.put(`spam:${chatId}`, "1");
+    const name = displayName(message.from);
+    await telegram(env, "sendMessage", {
+      chat_id: ownerId,
+      text: `Banned user ${chatId} (${name}) due to spam keyword: ${spamHit}`,
+      link_preview_options: { is_disabled: true },
+    });
+    return;
+  }
+
   await forwardToOwner(message, env, ownerId, chatId);
+}
+
+async function getSpamKeywords(env) {
+  const raw = await env.BOT_KV.get(SPAM_KEYWORDS_KEY);
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function setSpamKeywords(env, keywords) {
+  // sort + dedupe (case-insensitive dedupe, keep first occurrence casing)
+  const seen = new Set();
+  const unique = [];
+  for (const kw of keywords) {
+    const trimmed = String(kw).trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    unique.push(trimmed);
+  }
+  unique.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  await env.BOT_KV.put(SPAM_KEYWORDS_KEY, JSON.stringify(unique));
+  return unique;
+}
+
+async function checkSpamKeywords(env, message) {
+  const keywords = await getSpamKeywords(env);
+  if (keywords.length === 0) return null;
+
+  const text =
+    (typeof message.text === "string" ? message.text : "") +
+    "\n" +
+    (typeof message.caption === "string" ? message.caption : "");
+
+  const lower = text.toLowerCase();
+  for (const kw of keywords) {
+    if (kw && lower.includes(kw.toLowerCase())) {
+      return kw;
+    }
+  }
+  return null;
 }
 
 async function forwardToOwner(message, env, ownerId, chatId) {
@@ -185,6 +243,75 @@ async function handleOwnerMessage(message, env) {
   const replied = message.reply_to_message;
   const route = parseRoute(replied?.text) ?? parseRoute(replied?.caption);
 
+  // Owner commands that do NOT require a reply.
+  if (typeof message.text === "string") {
+    if (isCommand(text, "addspamkw")) {
+      const args = text.replace(/^\/addspamkw(?:@\w+)?\s*/i, "").trim();
+      if (!args) {
+        await telegram(env, "sendMessage", {
+          chat_id: message.chat.id,
+          text: "Usage: /addspamkw <keyword1> [keyword2] ...",
+          reply_parameters: { message_id: message.message_id },
+        });
+        return;
+      }
+      const toAdd = args.split(/\s+/).filter(Boolean);
+      const current = await getSpamKeywords(env);
+      const updated = await setSpamKeywords(env, [...current, ...toAdd]);
+      await telegram(env, "sendMessage", {
+        chat_id: message.chat.id,
+        text: formatKeywordsList(updated, "Added. Current spam keywords:"),
+        reply_parameters: { message_id: message.message_id },
+      });
+      return;
+    }
+
+    if (isCommand(text, "delspamkw")) {
+      const args = text.replace(/^\/delspamkw(?:@\w+)?\s*/i, "").trim();
+      if (!args) {
+        await telegram(env, "sendMessage", {
+          chat_id: message.chat.id,
+          text: "Usage: /delspamkw <keyword1> [keyword2] ...",
+          reply_parameters: { message_id: message.message_id },
+        });
+        return;
+      }
+      const toDel = new Set(
+        args
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((s) => s.toLowerCase())
+      );
+      const current = await getSpamKeywords(env);
+      const remaining = current.filter((kw) => !toDel.has(kw.toLowerCase()));
+      const updated = await setSpamKeywords(env, remaining);
+      await telegram(env, "sendMessage", {
+        chat_id: message.chat.id,
+        text: formatKeywordsList(updated, "Deleted. Current spam keywords:"),
+        reply_parameters: { message_id: message.message_id },
+      });
+      return;
+    }
+
+    // /unspam <user_id>  (no reply needed)
+    if (isCommand(text, "unspam")) {
+      const args = text.replace(/^\/unspam(?:@\w+)?\s*/i, "").trim();
+      if (args) {
+        const targetId = args.split(/\s+/)[0];
+        if (/^-?\d+$/.test(targetId)) {
+          await env.BOT_KV.delete(`spam:${targetId}`);
+          await telegram(env, "sendMessage", {
+            chat_id: message.chat.id,
+            text: `Unblocked ${targetId}. Their messages will be forwarded again.`,
+            reply_parameters: { message_id: message.message_id },
+          });
+          return;
+        }
+      }
+      // Fall through: if no valid id and no route, usage will be shown later.
+    }
+  }
+
   // Ignore messages that are not replies to notifications.
   // Only respond to commands to avoid interrupting the owner unnecessarily.
   if (!route) {
@@ -255,6 +382,13 @@ async function handleOwnerMessage(message, env) {
     text: truncate(content, MAX_TEXT_LENGTH),
     reply_parameters: replyParameters,
   });
+}
+
+function formatKeywordsList(keywords, prefix) {
+  if (keywords.length === 0) {
+    return `${prefix}\n(none)`;
+  }
+  return `${prefix}\n${keywords.map((k) => `• ${k}`).join("\n")}`;
 }
 
 async function forwardOwnerMedia(env, message, route, media, replyParameters) {
@@ -444,6 +578,9 @@ async function sendUsage(env, chatId, messageId) {
       "Usage:",
       "1. Reply directly to a notification forwarded by the bot to message the original sender.",
       "2. Reply with /spam to block a user, or /unspam to unblock them.",
+      "3. /unspam <user_id> to unblock by ID.",
+      "4. /addspamkw <kw...> add spam keywords.",
+      "5. /delspamkw <kw...> remove spam keywords.",
     ].join("\n"),
     reply_parameters: { message_id: messageId },
   });
